@@ -66,6 +66,62 @@ jobs:
       - name: Install pinned toolchain
         run: rustup toolchain install && cargo --version
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release --locked --test proptest_state
+      - run: cargo test --release --locked -p x402-batch-settlement --test proptest_state
         env:
           PROPTEST_CASES: ${{ inputs.proptest_cases }}
+
+  hub-postgres:
+    name: hub on Postgres (locking, restart proptest)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b
+        env:
+          POSTGRES_USER: hub
+          POSTGRES_PASSWORD: hub
+          POSTGRES_DB: hub
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U hub -d hub"
+          --health-interval 2s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install pinned toolchain
+        run: rustup toolchain install && cargo --version
+      - uses: Swatinem/rust-cache@v2
+      - run: make it-pg IT_PG_PORT=5432
+        env:
+          PROPTEST_CASES: "32"
+
+  hub-anvil:
+    name: hub on anvil (real contracts)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install pinned toolchain
+        run: rustup toolchain install && cargo --version
+      - uses: Swatinem/rust-cache@v2
+      # anvil (foundry image pinned by digest), canonical CREATE2 deployment, Postgres.
+      - run: make it-up
+      - run: make it-anvil
+      - name: Compose logs on failure
+        if: failure()
+        run: docker compose -p x402hub-it -f deploy/compose.yaml logs
+      - if: always()
+        run: make it-down
+
+  contracts:
+    name: contract artifacts are reproducible
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # docker solc 0.8.28 by digest; fails on any diff in the committed artifacts.
+      - run: make contracts-check
+
+  hub-image:
+    name: hub docker image builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: make docker-build

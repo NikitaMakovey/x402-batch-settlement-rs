@@ -183,9 +183,174 @@ The Go client never emits the first seven forms. The payload oracle follows the 
 
 Stateful behaviour without a Go counterpart: the verifier fails closed without an onchain observation (Go always has one from the facilitator), `CumulativeCheck::AtLeast`, and per-acceptance `stale_acceptance` on commits.
 
-## Out of scope (R2 and later)
+## R2: the hub (`crates/x402-batch-settlement-hub`)
 
-- **Hub.** Persistent stores (Postgres high-water mark and channel locking), claim batching, settle, and refund (`Refund` typed data, nonces).
-- **HTTP.** The 402 and `PAYMENT-SIGNATURE` plumbing, the `PAYMENT-RESPONSE` extra, and the facilitator `/verify` and `/settle` endpoints.
-- **Onchain.** RPC reads of `channels(id)`, `claim` and `claimWithSignature` transactions, deposit execution, ERC-3009 and Permit2 signature checks, EIP-6492 and ERC-1271.
-- **Post-v2.33.0 upstream changes.** For example, the `withdrawal_pending` reason on upstream `main` is not implemented.
+The hub is a seller and a facilitator for `batch-settlement` on one EVM chain. It
+reuses the R1 `Verifier` unchanged: every state transition of a channel runs the R1
+code on a Postgres row locked with `SELECT … FOR UPDATE`. The cross-repo contract it
+implements is the R2 contract (`r2-contract.md`, kept with the main repository's
+design notes); section numbers below refer to it.
+
+### Components
+
+| Module | Role |
+|---|---|
+| `http::seller` | `GET /paid/{*path}`: x402 v2 resource server, `batch-settlement` only (§4.3) |
+| `http::facilitator` | `GET /supported`, `POST /verify`, `POST /settle` in the shape of the Go `HTTPFacilitatorClient` (§4.4) |
+| `http::admin` | `POST /admin/claim`, `GET /admin/channels`, `GET /admin/txs` on a separate listener, Bearer token (§4.5) |
+| `hub` | request processing: tx A (`accept`), tx B (`commit`), `release`, the corrective 402 state |
+| `verifier_adapter` | `RowStore`: a single-record R1 `ChannelStore`; the R1 verifier runs on the locked row and the result is written back in the same database transaction |
+| `store::{pg,mem}` | `HubStore` / `HubTx` traits; Postgres (sqlx, no compile-time queries) and an in-memory twin with the same constraints, used by the property tests |
+| `txs` | write-ahead transactions: prepare (sign + store) → broadcast → receipt → boot recovery (§4.7) |
+| `deposit`, `claim`, `watch` | ERC-3009 deposits with dedupe, `claimWithSignature` batching, `WithdrawInitiated` watcher and background workers |
+| `chain::{alloy,fake}` | `ChainClient` over raw JSON-RPC (alloy `RpcClient`), and `FakeChain`, an in-process chain with the contract's deposit / claim / settle semantics |
+| `contracts` | `sol!` bindings, `ClaimBatch` digest, committed artifacts, CREATE2 address and runtime-code checks |
+
+### Request processing (seller)
+
+1. Decode `PAYMENT-SIGNATURE`; R1 `verify_payment` against the route requirements.
+2. If the row's onchain mirror is older than `HUB_ONCHAIN_STALE_SECS`, or a timed
+   withdrawal is pending, read `channels(id)`, `pendingWithdrawals(id)` and
+   `refundNonce(id)` and apply them with R1 `observe_onchain` (it fails closed
+   without an observation). While a withdrawal of `amount` is pending, R1 evaluates
+   the ceiling against `max(balance − amount, totalClaimed)`, the balance left after
+   `finalizeWithdraw` (which pays `min(amount, balance − totalClaimed)`), so every
+   charge stays claimable.
+3. **tx A**: upsert and lock the channel row, R1 `accept_at`, append a
+   `hub_vouchers` row, commit. A rejection still commits the refreshed mirror and
+   returns 402 with the R1 reason; `cumulative_amount_mismatch` and
+   `cumulative_below_claimed` carry `extra.channelState` (with
+   `chargedCumulativeAmount`) and `extra.voucherState`, which the Go client uses to
+   resync.
+4. Deposit payloads: execute the deposit (write-ahead, wait for the receipt); a
+   failure releases the reservation and returns 402
+   `…_deposit_transaction_failed`.
+5. **tx B**: R1 `commit_charge(acceptance, price × HUB_CHARGE_BPS / 10000)`, mark the
+   `hub_vouchers` row committed, commit. Only then 200 with `PAYMENT-RESPONSE`
+   (`extra.chargedAmount`, `extra.channelState`).
+
+A crash between tx A and tx B leaves a reservation that lapses after
+`pending_ttl_ms(maxTimeoutSeconds)`; the client may present the same voucher again,
+and the lapsed acceptance can no longer commit (`stale_acceptance`).
+
+Two hub processes on one database serialize on the row lock, so the high-water mark
+is atomic across processes (`tests/pg_store.rs` races 16 requests from two hubs on
+one voucher: exactly one is accepted).
+
+### Claims
+
+* The hub claims what it **charged**, not the signed ceiling: a claim row is
+  `{voucher: {config, maxClaimable = stored ceiling}, signature, totalClaimed = charged}`.
+  Hence onchain `totalClaimed ≤ charged ≤ ceiling` always.
+* `prepare_claim` selects claimable rows with `FOR UPDATE SKIP LOCKED` (rows with a
+  voucher, `charged > claim_target`, `charged > totalClaimed`, no claim in flight),
+  up to `HUB_MAX_CLAIMS_PER_TX`, signs the `ClaimBatch` digest with
+  `HUB_RECEIVER_AUTHORIZER_KEY`, signs the transaction with `HUB_TX_SENDER_KEY`, and
+  stores the raw transaction, the claim rows, `claim_target = charged` and
+  `claim_tx_id` in one database transaction. A channel is in at most one open claim
+  transaction; concurrent claimers on two processes split the channels.
+* A mined receipt applies `Claimed.newTotalClaimed` (R1 `observe_onchain`) and
+  clears `claim_tx_id`; a revert or a consumed nonce resets `claim_target` to the
+  onchain `totalClaimed`, so the next claim retries.
+* Triggers: `POST /admin/claim`, `HUB_CLAIM_INTERVAL_SECS`, `HUB_CLAIM_THRESHOLD`, and
+  a `WithdrawInitiated` event on an own channel (the receiver must claim before the
+  withdraw delay elapses). The watcher records the withdrawal amount and claims
+  every channel with a pending withdrawal on each pass, so charges accepted during
+  the window are claimed too. Its first pass re-reads every channel with unclaimed
+  charges (withdrawals older than its log lookback, or initiated while it was down).
+* `claimWithSignature` reverts as a whole when one row fails (`ClaimExceedsBalance`
+  after a withdrawal finalized). Rows with `charged` above the mirrored balance are
+  skipped; a batch that still reverts in `eth_estimateGas` is split: each row is
+  simulated alone, failing rows are skipped with a fresh onchain read (later runs
+  skip them without simulating), and the other rows are claimed. Skipped rows are
+  reported in the claim report and never stop the run.
+
+### Write-ahead transactions and restart safety
+
+Every onchain write (deposit, claim, settle) is signed locally and stored as
+`hub_txs(status = 'signed', raw_tx, tx_hash, nonce)` before it is broadcast; the
+sender nonce is a locked `hub_nonces` row. At boot, `recover()` raises the stored
+nonce to the node's pending nonce and drives every open transaction: a receipt is
+applied; a nonce already used on chain without a receipt for this hash marks the
+transaction `failed` (and frees its channels); anything else is re-broadcast from
+`raw_tx`. The monitor repeats this every second (re-broadcasting every 30 s), so a
+transaction lost by the node is sent again.
+
+Every 5 s the monitor also checks `mined` transactions against the `finalized`
+block (`eth_getBlockByNumber("finalized")`): a receipt at or below it makes the
+transaction `finalized`. A receipt that disappeared means the block was reorged out:
+the transaction goes back to `broadcast` and is re-sent from `raw_tx` (same nonce),
+the mirrors of its channels are re-read and set (not merged: `totalClaimed` may go
+down), and a claim is marked in flight again on its channels. Residual risk:
+requests served against a reorged-out deposit are paid only if the re-sent deposit
+is mined again (its ERC-3009 authorization must still be valid); a reverted
+transaction is not tracked after its receipt.
+
+Only one process may send with a key: the hub holds
+`pg_try_advisory_lock(hashtext('x402-hub-sender:' || lower(sender)))` on a dedicated
+connection and exits when it is taken.
+
+Deposits are deduplicated by `deposit:{payer}:{erc3009 nonce}`: a re-sent deposit
+payload returns the stored transaction instead of a second broadcast.
+
+`tests/proptest_restart.rs` checks this as a state machine over `MemStore` (and
+`PgStore` with `HUB_TEST_DATABASE_URL`) and `FakeChain`. Actions: deposit (with a
+crash between deposit and commit), accept, commit, release, crash (optionally the
+node forgets its pool), boot, claim-prepare, broadcast, mine, monitor, time lapse.
+After every step: `charged ≤ ceiling`, `claim_target ≤ charged`, onchain
+`totalClaimed ≤ charged`, at most one open claim per channel, and Σ committed charges
+in `hub_vouchers` = `charged` (no lost voucher). After a final boot and drain, onchain
+`totalClaimed` and Σ `Claimed.claimAmount` equal `charged` for every channel (no
+double claim, nothing unclaimed). Mutating the claim amount to the ceiling, or
+dropping the in-flight marker, makes it fail within a few cases.
+
+### Contracts and the local chain
+
+`crates/x402-batch-settlement-hub/contracts` holds the self-contained solc standard
+JSON input (upstream x402 `contracts/evm/src` + OpenZeppelin, sha256 `530558b6…`),
+`build.sh` (docker `ethereum/solc:0.8.28` by digest), and the generated artifacts:
+init code, ABI, and runtime code with immutable references. The compiled init code
+reproduces the canonical CREATE2 addresses `0x4020…0003` / `0x4020…0004` (unit test),
+so on anvil the real bytecode lands at the real addresses through the preinstalled
+deterministic deployer (`deploy/deploy.sh`, idempotent).
+
+At startup the hub compares the code at both addresses with the committed runtime
+code with every immutable filled in, and refuses to run on a mismatch: for
+`x402BatchSettlement` the OpenZeppelin `EIP712` immutables (domain separator for
+`HUB_CHAIN_ID` and the canonical address, chain id, address, hashed and short-string
+name `x402 Batch Settlement` and version `1`), for `ERC3009DepositCollector` the
+settlement address it forwards to. Nothing is masked, so a collector deployed with
+another settlement address does not pass. It also checks `eth_chainId` against
+`HUB_CHAIN_ID`.
+
+### Facilitator semantics
+
+* `/verify` is stateless with respect to the high-water mark (that is the seller's):
+  R1 stateless checks plus bounds from a fresh `channels(id)` read; deposits also
+  check the payer's token balance, the ERC-3009 window, and simulate
+  `deposit(…)` with `eth_call` from the transaction sender.
+* `/settle`: `deposit` executes the deposit; `claim` relays `claimWithSignature` and
+  **requires** `claimAuthorizerSignature` (the hub never signs claims for other
+  sellers); `settle` calls `settle(receiver, token)` and reports the `Settled`
+  amount; `refund` and unknown actions return `…_unknown_settle_action`. A broadcast
+  without a receipt within the timeout returns `settlement_pending` with the hash.
+* `/verify` and `/settle` require `HUB_FACILITATOR_TOKEN` (Bearer); without it they
+  answer 401. `settle` first reads `receivers(receiver, token)` and returns
+  `…_nothing_to_settle` without a transaction when `totalClaimed ≤ totalSettled`
+  (as the Go facilitator). A re-sent `deposit` whose transaction is already stored
+  (same ERC-3009 nonce) returns that transaction's result instead of failing the
+  nonce check.
+* `/supported` advertises no `extra.receiverAuthorizer`: the hub never signs claims
+  for callers, and the spec forbids advertising one then.
+
+## Out of scope (R3 and later)
+
+- **Refunds.** The cooperative refund flow (`refundWithSignature`) and
+  `withdrawal_pending`. Payer-side timed withdrawals are handled as described in
+  *Claims*.
+- **Facilitator-managed vouchers** (`voucherManager: "facilitator"`).
+- **Signature schemes.** Permit2 deposits, ERC-1271 and EIP-6492 payers.
+- **Multi-chain / multi-token hubs**, and `HUB_SETTLE_AFTER_CLAIM` (`true` is
+  refused at startup).
+- **Post-v2.33.0 upstream changes.** For example, the `withdrawal_pending` reason on
+  upstream `main` is not implemented.

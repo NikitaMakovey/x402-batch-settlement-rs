@@ -6,6 +6,11 @@ A Rust verifier for vouchers in the [x402](https://github.com/x402-foundation/x4
 
 In `batch-settlement`, a client deposits once into an onchain escrow (`x402BatchSettlement`, CREATE2 at `0x4020074e9dF2ce1deE5A9C1b5c3f541D02a10003`). After that it pays for each request with an off-chain EIP-712 voucher, `Voucher(bytes32 channelId, uint128 maxClaimableAmount)`. Vouchers are cumulative: the receiver later claims the latest one.
 
+The workspace has two crates:
+
+- [`x402-batch-settlement`](crates/x402-batch-settlement) (R1): the verifier, described below.
+- [`x402-batch-settlement-hub`](crates/x402-batch-settlement-hub) (R2): a seller and facilitator service built on it, with a Postgres high-water mark and batched onchain claims. See [The hub](#the-hub-r2).
+
 The crate `x402-batch-settlement` covers:
 
 - **Wire types.** serde types with the Go SDK's JSON shape: `deposit`, `voucher` and `PaymentRequirements`.
@@ -60,6 +65,56 @@ Property tests ([`tests/proptest_state.rs`](crates/x402-batch-settlement/tests/p
 - rejected operations change nothing;
 - at most one live acceptance per channel, so one voucher never pays for two requests.
 
+## The hub (R2)
+
+`x402-hub` (crate `x402-batch-settlement-hub`, not published) is an axum service for one EVM chain and one token:
+
+- **Seller.** `GET /paid/{*path}` is an x402 v2 resource that accepts only `batch-settlement`. A paid request runs the R1 verifier on a Postgres row locked with `SELECT … FOR UPDATE` (tx A), executes a deposit if the payload carries one, and commits the charge (tx B) before answering `200` with `PAYMENT-RESPONSE`. The per-channel high-water mark is therefore atomic across hub processes. Rejections are `402` with the Go reason; a cumulative mismatch carries the channel and voucher state the Go client uses to resync.
+- **Facilitator.** `GET /supported`, `POST /verify`, `POST /settle` (deposit, claim with `claimAuthorizerSignature`, settle) in the shape the Go SDK `HTTPFacilitatorClient` expects. `/verify` and `/settle` need `HUB_FACILITATOR_TOKEN`: `/settle` signs and pays gas, so it is never open.
+- **Claims.** One `claimWithSignature` transaction for many vouchers and channels, claiming exactly what was charged (`totalClaimed = charged ≤ signed ceiling`). Triggered by `POST /admin/claim`, an interval, a per-channel threshold, or a `WithdrawInitiated` event. A channel that cannot be claimed (its withdrawal finalized first) is skipped; it does not block the batch.
+- **Timed withdrawals.** While a payer's withdrawal is pending the hub claims the channel on every watcher pass and accepts vouchers only up to what stays after `finalizeWithdraw`.
+- **Restart safety.** Every transaction is signed and stored before broadcast and re-sent at boot; mined transactions are tracked to the `finalized` block and re-sent after a reorg; a single-writer advisory lock per sender key; a startup check that the code at `0x4020…0003` / `0x4020…0004` is the committed contract runtime with the immutables expected on this chain.
+
+Configuration is `HUB_*` environment variables:
+
+| Variable | Default | |
+|---|---|---|
+| `HUB_DATABASE_URL`, `HUB_RPC_URL`, `HUB_CHAIN_ID` | required | Postgres, JSON-RPC, expected `eth_chainId` |
+| `HUB_TOKEN_ADDRESS`, `HUB_TOKEN_NAME`, `HUB_TOKEN_VERSION` | required, `USDC`, `2` | asset and its EIP-712 domain |
+| `HUB_RECEIVER_ADDRESS` | required | `payTo` |
+| `HUB_RECEIVER_AUTHORIZER_KEY` | required | signs `ClaimBatch`; its address is `extra.receiverAuthorizer` |
+| `HUB_TX_SENDER_KEY` | required | sends deposit / claim / settle transactions |
+| `HUB_ADMIN_TOKEN` | required | Bearer token of the admin API |
+| `HUB_FACILITATOR_TOKEN` | empty (`/verify`, `/settle` off) | Bearer token for `/verify` and `/settle` |
+| `HUB_LISTEN_ADDR`, `HUB_ADMIN_ADDR` | `0.0.0.0:8402`, `0.0.0.0:8403` | public and admin listeners |
+| `HUB_PUBLIC_URL` | from `Host` | origin used in `resource.url` |
+| `HUB_PRICE`, `HUB_MIN_DEPOSIT`, `HUB_CHARGE_BPS` | `10000`, `10 × price`, `10000` | price (> 0), deposit hint (≥ price), charged share of the price |
+| `HUB_WITHDRAW_DELAY`, `HUB_MAX_TIMEOUT_SECONDS` | `900`, `300` | requirement fields |
+| `HUB_CLAIM_INTERVAL_SECS`, `HUB_CLAIM_THRESHOLD`, `HUB_MAX_CLAIMS_PER_TX` | `0` (off), `0` (off), `100` | claim policy |
+| `HUB_ONCHAIN_STALE_SECS`, `HUB_WATCH_INTERVAL_SECS` | `30`, `5` | onchain mirror refresh, `WithdrawInitiated` polling |
+| `HUB_SETTLE_AFTER_CLAIM` | `false` | reserved; `true` is refused at startup (use `POST /settle`) |
+| `RUST_LOG` | `info` | |
+
+`x402-hub healthcheck` exits 0 when `/readyz` on the local listener answers 200 (the image's `HEALTHCHECK`).
+
+Local stack (anvil with the real contracts at their canonical CREATE2 addresses, Postgres, the hub image):
+
+```sh
+make it-up                       # anvil + deploy/deploy.sh + postgres (deploy/compose.yaml)
+make it-pg                       # Postgres tests: locking, SKIP LOCKED claims, restart proptest on PgStore
+make it-anvil                    # deposit -> 100 vouchers -> restart -> 1 claim on the real contract
+make it-down
+make docker-build                # x402-batch-settlement-hub:local
+docker compose -f deploy/compose.yaml --profile hub up   # the hub on top of the stack
+make contracts-check             # recompile the contracts (docker solc) and fail on a diff
+```
+
+`FOUNDRY_IMAGE` overrides the digest-pinned foundry image, for example when the image was loaded locally by tag. The keys in `deploy/compose.yaml` and the tests are the public anvil development keys.
+
+The full path with the gateway lives in the main repo: `make e2e-batch` in [x402-spend-gateway](https://github.com/NikitaMakovey/x402-spend-gateway) builds this hub from a checkout (`HUB_REPO_DIR`). It pays 1000 vouchers through the gateway, with a hub restart midway, then makes one claim. It checks that the gateway's books, the hub and the chain agree. It also tests the corrective 402 and the hub acting as facilitator for a Go SDK resource server.
+
+Without docker, `cargo test` runs the hub tests against `MemStore` and `FakeChain`, an in-process chain with the contract's deposit, claim and settle semantics. The Postgres and anvil tests skip unless `HUB_TEST_DATABASE_URL` / `HUB_IT_RPC_URL` + `HUB_IT_DATABASE_URL` are set.
+
 ## Development
 
 The Rust version is pinned in `rust-toolchain.toml` (1.100.1). `mise.toml` pins the same Rust and Go 1.26.10 for local use, and `make toolchain-check` keeps the two Rust pins equal.
@@ -71,12 +126,13 @@ make fmt-check
 make vectors         # regenerate testdata/vectors.json from the Go SDK
 make vectors-check   # regenerate and fail on git diff
 make proptest-full   # PROPTEST_CASES=10000, release build
+make it              # hub integration tests on docker (see above)
 ```
 
 The number of proptest cases is controlled by the standard `PROPTEST_CASES` environment variable:
 
 ```sh
-PROPTEST_CASES=10000 cargo test --release --test proptest_state
+PROPTEST_CASES=10000 cargo test --release -p x402-batch-settlement --test proptest_state
 ```
 
 CI keeps the default of 256. The 10,000-case run is a manual `workflow_dispatch` job.
@@ -91,25 +147,24 @@ This repository is its Rust companion, milestone R1: the verifier core for `batc
 - the seller-reported charge is bounded: at most the price the request was accepted for, and never above the signed ceiling;
 - `claimed ≤ signed_ceiling`.
 
-R2 will build a small hub on top of this crate: a Postgres high-water mark, a claim against the contract on anvil, and an end-to-end test with the gateway.
+R2 adds the hub on top of this crate: a Postgres high-water mark, batched claims against the real contract on anvil, and the facilitator API the gateway's end-to-end test talks to.
 
 ## Status
 
-R1 (minimal verifier) is in place, at version 0.1.0 (unreleased). The API may change, and the crate is not published to crates.io.
+R1 (verifier) and R2 (hub) are in place, at version 0.0.2 (unreleased). The API may change, and the crates are not published to crates.io.
 
-Out of scope for now (see [docs/design.md](docs/design.md#out-of-scope-r2-and-later)):
+Out of scope for now (see [docs/design.md](docs/design.md#out-of-scope-r3-and-later)):
 
-- RPC, onchain claims and settlement;
-- refunds;
+- cooperative refunds (the hub claims around payer withdrawals, but has no refund flow);
 - facilitator-managed vouchers;
-- ERC-3009, Permit2, ERC-1271 and EIP-6492 signature checks;
-- HTTP.
+- Permit2 deposits, ERC-1271 and EIP-6492 payers;
+- multi-chain or multi-token hubs.
 
 Do not use it to protect real funds yet.
 
 ## Disclaimer
 
-This is an independent project. It is not affiliated with, endorsed by or maintained by the x402 Foundation, Coinbase or Polygon. "x402" refers to the open protocol. The test keys in `tools/vectorgen` are the well-known public anvil keys: never fund them.
+This is an independent project. It is not affiliated with, endorsed by or maintained by the x402 Foundation, Coinbase or Polygon. "x402" refers to the open protocol. The test keys in `tools/vectorgen`, the hub tests and `deploy/` are the well-known public anvil keys: never fund them.
 
 ## License
 

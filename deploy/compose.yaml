@@ -1,0 +1,95 @@
+# Local batch-settlement stack: anvil + the canonical contracts + Postgres + hub.
+#
+#   make it-up       # anvil, postgres, deployer (one-shot)
+#   make it-anvil    # cargo test against it
+#   make it-down
+#
+# FOUNDRY_IMAGE defaults to the digest pin. A registry that serves only the tag
+# (or an image loaded with `docker load`, which has no repo digest) can override
+# it, e.g. FOUNDRY_IMAGE=ghcr.io/foundry-rs/foundry:v1.10.1.
+#
+# Observed on foundry v1.10.1 with --slots-in-an-epoch 1: the `finalized` tag
+# reports latest - 2. Tests advance finality with anvil_mine, never by sleeping.
+name: x402hub
+
+x-foundry-image: &foundry-image ${FOUNDRY_IMAGE:-ghcr.io/foundry-rs/foundry:v1.10.1@sha256:477ed6a2574fcec250633915433201994a92dc7476697cda02adf684d9b42092}
+
+services:
+  anvil:
+    image: *foundry-image
+    entrypoint: ["anvil"]
+    command: ["--host", "0.0.0.0", "--port", "8545", "--chain-id", "31337", "--slots-in-an-epoch", "1"]
+    ports:
+      - "127.0.0.1:${ANVIL_PORT:-8545}:8545"
+    healthcheck:
+      test: ["CMD", "cast", "block-number", "--rpc-url", "http://127.0.0.1:8545"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  deployer:
+    image: *foundry-image
+    entrypoint: ["/bin/sh", "/deploy/deploy.sh"]
+    environment:
+      RPC_URL: http://anvil:8545
+      ARTIFACTS_DIR: /artifacts
+      OUT_DIR: /tmp/out # the foundry image runs as a non-root user; addresses.json is also printed
+    volumes:
+      - ./deploy.sh:/deploy/deploy.sh:ro
+      - ../crates/x402-batch-settlement-hub/contracts:/artifacts:ro
+    depends_on:
+      anvil:
+        condition: service_healthy
+    restart: "no"
+
+  postgres:
+    image: postgres:17-alpine@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b
+    environment:
+      POSTGRES_USER: hub
+      POSTGRES_PASSWORD: hub
+      POSTGRES_DB: hub
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      # -h 127.0.0.1: the image's init phase runs a socket-only server, so a
+      # socket check passes before Postgres listens on TCP.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "5432", "-U", "hub", "-d", "hub"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  # The hub itself (profile `hub`: `docker compose --profile hub up`).
+  hub:
+    profiles: ["hub"]
+    image: ${HUB_IMAGE:-x402-batch-settlement-hub:local}
+    build:
+      context: ..
+      dockerfile: crates/x402-batch-settlement-hub/Dockerfile
+    environment:
+      HUB_DATABASE_URL: postgres://hub:hub@postgres:5432/hub
+      HUB_RPC_URL: http://anvil:8545
+      HUB_CHAIN_ID: "31337"
+      HUB_TOKEN_ADDRESS: "0x5FbDB2315678afecb367f032d93F642f64180aa3"
+      HUB_RECEIVER_ADDRESS: "0x90F79bf6EB2c4f870365E785982E1f101E93b906"          # anvil #3
+      # anvil #2 / #1: public development keys, never use them elsewhere.
+      HUB_RECEIVER_AUTHORIZER_KEY: "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a"
+      HUB_TX_SENDER_KEY: "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"
+      HUB_ADMIN_TOKEN: ${HUB_ADMIN_TOKEN:-dev-admin-token}
+      # /verify and /settle are off without it.
+      HUB_FACILITATOR_TOKEN: ${HUB_FACILITATOR_TOKEN:-dev-facilitator-token}
+      HUB_PUBLIC_URL: ${HUB_PUBLIC_URL:-http://127.0.0.1:8402}
+      RUST_LOG: info
+    ports:
+      - "127.0.0.1:8402:8402"
+      - "127.0.0.1:8403:8403"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      deployer:
+        condition: service_completed_successfully
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "x402-hub", "healthcheck"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
