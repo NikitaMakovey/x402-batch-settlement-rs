@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc bc2a46dbb8dcb17779b2d7b0cd2a17f665fba49a543ceb281dc24ccd05b501f7 # shrinks to first = Some(Unbounded), ops = [Accept { ch: 0, pick: Exact, price: 1, deposit: None }]
+cc f4075fca22215471ef4a61079d2723418bf00ed4bbdebc92f9005e6c08c5dfef # shrinks to first = None, ops = [Observe { ch: 0, balance: Amount(296), claimed_delta: 0 }, Accept { ch: 0, pick: Exact, price: 0, deposit: None }, Accept { ch: 0, pick: Exact, price: 1, deposit: None }]

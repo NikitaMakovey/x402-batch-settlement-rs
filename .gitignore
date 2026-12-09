@@ -1,0 +1,9 @@
+/target/
+**/*.rs.bk
+*.orig
+/tools/vectorgen/vectorgen
+.DS_Store
+.idea/
+.vscode/
+# proptest failure seeds are local; commit one deliberately if it is a regression
+proptest-regressions/

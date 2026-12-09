@@ -1,0 +1,5 @@
+# Local tool versions. rust-toolchain.toml is the source of truth for Rust (CI
+# uses rustup); `make toolchain-check` keeps the two Rust pins equal.
+[tools]
+rust = "1.100.1"
+go = "1.26.10"

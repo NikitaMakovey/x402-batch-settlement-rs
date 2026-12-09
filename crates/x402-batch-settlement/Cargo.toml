@@ -1,0 +1,27 @@
+[package]
+name = "x402-batch-settlement"
+description = "Verifier for x402 batch-settlement (EVM) vouchers, interoperable with the official Go SDK"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["x402", "eip712", "payment-channels", "ethereum", "vouchers"]
+categories = ["cryptography::cryptocurrencies"]
+
+[dependencies]
+alloy-primitives.workspace = true
+alloy-sol-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+alloy-signer.workspace = true
+alloy-signer-local.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true
