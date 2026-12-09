@@ -27,7 +27,7 @@ jobs:
     name: fmt, clippy, test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # rustup reads rust-toolchain.toml (1.100.1 + rustfmt + clippy) on first use.
       - name: Install pinned toolchain
         run: rustup toolchain install && cargo --version
@@ -46,8 +46,8 @@ jobs:
     name: vectors are reproducible
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: tools/vectorgen/go.mod
           cache-dependency-path: tools/vectorgen/go.sum
@@ -62,7 +62,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install pinned toolchain
         run: rustup toolchain install && cargo --version
       - uses: Swatinem/rust-cache@v2
